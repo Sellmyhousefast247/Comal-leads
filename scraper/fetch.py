@@ -329,13 +329,58 @@ class OdysseyScraper:
 # ---------------------------------------------------------------------------
 # Monthly foreclosure posting PDF (scanned -> OCR)
 # ---------------------------------------------------------------------------
+SUFFIX = (r"ROAD|RD|STREET|ST|DRIVE|DR|LANE|LN|COURT|CT|CIRCLE|CIR|TRAIL|TRL|"
+          r"AVENUE|AVE|BOULEVARD|BLVD|WAY|PASS|PATH|LOOP|RUN|COVE|CV|BEND|PARK|"
+          r"PKWY|PARKWAY|HOLLOW|HL|HILL|HILLS|RIDGE|CANYON|CREEK|VALLEY|VIEW|VW|"
+          r"CROSSING|XING|TERRACE|TER|PLACE|PL|POINT|PT|SPRINGS?|MEADOWS?|OAKS?")
+
 STREET_RE = re.compile(
-    r"\b(\d{2,6}\s+[A-Z][A-Za-z0-9 .'-]{2,40}?"
-    r"(?:ROAD|RD|STREET|ST|DRIVE|DR|LANE|LN|COURT|CT|CIRCLE|CIR|TRAIL|TRL|"
-    r"AVENUE|AVE|BOULEVARD|BLVD|WAY|PASS|PATH|LOOP|RUN|COVE|CV|BEND|PARK|"
-    r"PKWY|PARKWAY|HOLLOW|HL|HILL|HILLS|RIDGE|CANYON|CREEK|VALLEY|VIEW|"
-    r"CROSSING|XING|TERRACE|TER|PLACE|PL|POINT|PT|SPRINGS?|MEADOWS?|OAKS?))"
-    r"\b[,.]?\s*(?:#?\s*\d+[A-Z]?)?", re.I)
+    r"\b(\d{1,6}(?:\s+(?:N|S|E|W|NE|NW|SE|SW))?"
+    r"(?:\s+[A-Z][A-Z0-9.'-]{0,19}){1,4}"
+    r"\s+(?:" + SUFFIX + r"))\b"
+    r"(?:[,.]?\s*(?:#|APT|UNIT|STE|LOT)\s*[A-Z0-9-]{1,6})?", re.I)
+
+BOILERPLATE_RE = re.compile(
+    r"\b(ASSERT|PROTECT|DEED|TRUST|EARLIEST|LATER|NOTICE|RIGHTS|ARMED|FORCES|"
+    r"SERVICE|MEMBER|HOURS|THEREAFTER|SUBSTITUTE|TRUSTEE|APPOINT|SECURED|"
+    r"OBLIGATION|INDEBTEDNESS|COUNTY|TEXAS|SALE|BIDDER|AUCTION|AM|PM)\b", re.I)
+
+PROPERTY_CUE_RE = re.compile(
+    r"(PROPERTY\s+ADDRESS|COMMONLY\s+KNOWN\s+AS|PROPERTY\s+TO\s+BE\s+SOLD|"
+    r"THE\s+REAL\s+PROPERTY|SITUS|LOCATED\s+AT|ADDRESS\s+OF\s+THE\s+PROPERTY)", re.I)
+
+
+# Inside a property-cue window a street name need not end in a known suffix
+# (Texas has plenty: "Copper Penny", "Prince Valiant"), but it must be
+# followed by a comma + city/state to count.
+CUE_ADDR_RE = re.compile(
+    r"^[\s:.-]*(\d{1,6}(?:\s+[A-Z][A-Z0-9.'-]{0,19}){1,5})\s*,\s*[A-Z]", re.I)
+
+
+def extract_street(text: str) -> str:
+    """Pick the subject-property street from an OCR'd trustee-sale notice.
+    Prefers a match that follows a property cue; rejects boilerplate."""
+    up = text.upper()
+    cue = PROPERTY_CUE_RE.search(up)
+    windows = []
+    if cue:
+        m = CUE_ADDR_RE.match(up[cue.end():cue.end() + 120])
+        if m:
+            cand = re.sub(r"\s+", " ", m.group(1)).strip()
+            if not BOILERPLATE_RE.search(cand):
+                return cand.title()
+        windows.append(up[cue.end():cue.end() + 300])
+    windows.append(up)
+    for window in windows:
+        for m in STREET_RE.finditer(window):
+            cand = re.sub(r"\s+", " ", m.group(1)).strip()
+            if BOILERPLATE_RE.search(cand):
+                continue
+            if not re.match(r"^\d{1,6}\s", cand):
+                continue
+            return cand.title()
+    return ""
+
 ZIP_RE = re.compile(r"\b(NEW BRAUNFELS|SPRING BRANCH|CANYON LAKE|BULVERDE|"
                     r"FISCHER|GARDEN RIDGE|SCHERTZ|SELMA)\b[^0-9]{0,20}(\d{5})", re.I)
 SALE_DATE_RE = re.compile(r"(January|February|March|April|May|June|July|August|"
@@ -393,7 +438,7 @@ def fetch_fc_pdf_records(session) -> list:
 
         for n in notices:
             text = n["text"]
-            addr_m = STREET_RE.search(text.upper())
+            prop_addr = extract_street(text)
             zip_m = ZIP_RE.search(text)
             date_m = SALE_DATE_RE.search(text)
             mort_m = re.search(r"(?:executed by|Grantor\(?s?\)?:?)\s+([A-Z][A-Za-z ,.'-]{4,60})",
@@ -413,7 +458,7 @@ def fetch_fc_pdf_records(session) -> list:
                 cat_label=(f"Trustee Sale {sale}" if sale else "Trustee Sale Posting"),
                 filed=datetime.now().strftime("%Y-%m-%d"),
                 owner=_norm_ws(mort_m.group(1)) if mort_m else "",
-                prop_address=_norm_ws(addr_m.group(1)).title() if addr_m else "",
+                prop_address=_norm_ws(prop_addr),
                 prop_city=_norm_ws(zip_m.group(1)).title() if zip_m else "",
                 prop_zip=zip_m.group(2) if zip_m else "",
                 legal=(f"Trustee sale date: {sale}. " if sale else "") +
